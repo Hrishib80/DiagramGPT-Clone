@@ -1,0 +1,948 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DiagramGPT Clone — Text to Diagram with Groq + Mermaid</title>
+<meta name="description" content="Generate polished Mermaid diagrams from natural language using the Groq API. Single-file app, no backend." />
+<!-- mermaid.js v10 via CDN (only external dependency besides Groq API) -->
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  /* ================================================================
+     DESIGN: "Drafting Table" — the UI is itself a drawing sheet.
+     Subject: text → node-edge diagrams for builders. Audience:
+     engineers/PMs who sketch systems. Job: go from words to a clean
+     diagram with zero setup.
+     Tokens — 6 named hues (no warm-cream default, no acid-on-black):
+       Paper  #E9EEF6  cool drafting paper (light bg)
+       Ink    #131B2E  drawing ink (light text)
+       Cobalt #2447F9  plotter ink (primary / edges)
+       Copper #C75B1E  annotation pencil (single warm accent)
+       Graph  #C4D0E4  grid lines
+       Sheet  #FFFFFF  pinned drawing sheet
+     Dark theme flips to blueprint: deep sea paper, pale lines.
+     Type (system stacks only — no external fonts per spec):
+       Display = system heavy, tight tracking, sentence case
+       Eyebrow/Data = ui-monospace micro-labels (sheet nos., tags)
+     Signature (one risk): plotter-sheet viewport — corner
+     registration ticks + dotted graph + title-block header. The app
+     looks like the drawings it produces.
+     ================================================================ */
+  :root {
+    --paper: #E9EEF6;
+    --sheet: #FFFFFF;
+    --sheet-2: #F4F7FC;
+    --ink: #131B2E;
+    --muted: #5B6B8C;
+    --line: #C4D0E4;
+    --line-strong: #93A5C8;
+    --cobalt: #2447F9;
+    --cobalt-deep: #1A33C4;
+    --cobalt-soft: #E2E8FF;
+    --copper: #C75B1E;
+    --copper-soft: #FDEEDF;
+    --ok: #0E7A56;
+    --ok-bg: #DFF5EA;
+    --err: #B42318;
+    --err-bg: #FDE7E4;
+    --radius: 10px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --grid-dot: rgba(36, 71, 249, 0.14);
+    --shadow-hard: 4px 4px 0 rgba(19, 27, 46, 0.9);
+  }
+  [data-theme="dark"] {
+    --paper: #081226;
+    --sheet: #0D1B38;
+    --sheet-2: #101F40;
+    --ink: #E6EDFB;
+    --muted: #8CA0C7;
+    --line: #22345F;
+    --line-strong: #3A5086;
+    --cobalt: #7AA2FF;
+    --cobalt-deep: #A9C2FF;
+    --cobalt-soft: #16295E;
+    --copper: #F0A35E;
+    --copper-soft: #2A1D10;
+    --ok: #4ADE80;
+    --ok-bg: #0B2B1E;
+    --err: #FDA29B;
+    --err-bg: #2E1512;
+    --grid-dot: rgba(122, 162, 255, 0.16);
+    --shadow-hard: 4px 4px 0 rgba(0, 0, 0, 0.55);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: var(--font);
+    color: var(--ink);
+    min-height: 100vh;
+    /* dotted drafting graph over paper */
+    background-color: var(--paper);
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1.4px);
+    background-size: 22px 22px;
+    line-height: 1.6;
+    transition: background-color .3s ease, color .3s ease;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--cobalt); text-decoration: underline; text-underline-offset: 2px; }
+  :focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; border-radius: 4px; }
+
+  .wrap { max-width: 900px; margin: 0 auto; padding: 28px 18px 64px; animation: rise .45s ease both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+  /* ============ Title block header (signature) ============ */
+  header.top { margin: 6px 0 18px; }
+  .titleblock {
+    border: 1.5px solid var(--ink);
+    background: var(--sheet);
+    border-radius: var(--radius);
+    overflow: hidden;
+    box-shadow: var(--shadow-hard);
+  }
+  .tb-top {
+    display: flex; justify-content: space-between; align-items: stretch;
+    gap: 0; flex-wrap: wrap;
+  }
+  .tb-brand { padding: 18px 20px 14px; min-width: 0; flex: 1 1 420px; }
+  .eyebrow {
+    font-family: var(--mono); font-size: .7rem; letter-spacing: .14em;
+    text-transform: uppercase; color: var(--muted);
+    display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
+  }
+  .eyebrow::before { content: ""; width: 22px; height: 2px; background: var(--copper); display: inline-block; }
+  .tb-brand h1 {
+    margin: 0; font-size: 2rem; letter-spacing: -0.04em; line-height: 1.02; font-weight: 800;
+  }
+  .tb-brand h1 .thin { font-weight: 400; }
+  .tb-brand h1 .ink-dot { color: var(--cobalt); }
+  .tb-brand p { margin: 8px 0 0; color: var(--muted); font-size: .93rem; max-width: 56ch; }
+  .tb-meta {
+    display: grid; grid-template-columns: repeat(3, auto);
+    border-left: 1.5px solid var(--ink);
+    font-family: var(--mono); font-size: .72rem;
+  }
+  .tb-meta div { padding: 10px 14px; border-bottom: 1px solid var(--line); min-width: 86px; }
+  .tb-meta div:last-child { border-bottom: none; }
+  .tb-meta b { display: block; font-size: .62rem; letter-spacing: .12em; color: var(--muted); font-weight: 600; }
+  .tb-actions {
+    display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    border-top: 1.5px solid var(--ink); padding: 10px 12px; background: var(--sheet-2);
+  }
+  .tb-graph { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: .72rem; color: var(--muted); }
+  .top-actions { display: flex; gap: 8px; }
+
+  .icon-btn {
+    border: 1.5px solid var(--ink);
+    background: var(--sheet);
+    color: var(--ink);
+    border-radius: 8px;
+    padding: 7px 12px;
+    cursor: pointer;
+    font-size: .84rem; font-weight: 650;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: transform .15s ease, box-shadow .15s ease;
+    box-shadow: 2px 2px 0 rgba(19,27,46,.9);
+  }
+  [data-theme="dark"] .icon-btn { box-shadow: 2px 2px 0 rgba(0,0,0,.55); }
+  .icon-btn:hover { transform: translate(-1px,-1px); box-shadow: 3px 3px 0 rgba(19,27,46,.9); }
+  .icon-btn:active { transform: translate(1px,1px); box-shadow: 0 0 0 rgba(0,0,0,0); }
+
+  /* ============ Sheets (cards as pinned drawing sheets) ============ */
+  .card {
+    background: var(--sheet);
+    border: 1.5px solid var(--ink);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-hard);
+    padding: 20px;
+    margin-bottom: 18px;
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .card h2 { margin: 0; font-size: 1.28rem; letter-spacing: -0.025em; font-weight: 800; }
+  .card h2 .no { font-family: var(--mono); font-weight: 600; font-size: .78rem; color: var(--copper); letter-spacing: .1em; margin-right: 8px; }
+  .card .sub { margin: 2px 0 14px; color: var(--muted); font-size: .9rem; }
+  .sheet-no { font-family: var(--mono); font-size: .7rem; letter-spacing: .12em; color: var(--muted); text-transform: uppercase; }
+
+  label.lbl { display: block; font-weight: 700; font-size: .86rem; margin: 0 0 8px; letter-spacing: -0.01em; }
+  textarea#prompt {
+    width: 100%; min-height: 118px; resize: vertical;
+    border: 1.5px solid var(--ink); border-radius: 8px;
+    padding: 14px; font-family: var(--font); font-size: .98rem; line-height: 1.55;
+    background: var(--sheet-2); color: var(--ink); outline: none;
+    transition: box-shadow .15s ease;
+  }
+  textarea#prompt:focus { box-shadow: 3px 3px 0 var(--cobalt); }
+
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+  .row.space { justify-content: space-between; }
+  .meta { color: var(--muted); font-size: .82rem; font-family: var(--mono); }
+
+  select, input[type="text"], input[type="password"] {
+    border: 1.5px solid var(--ink); background: var(--sheet); color: var(--ink);
+    border-radius: 8px; padding: 9px 11px; font-size: .88rem; outline: none; font-family: var(--font);
+  }
+  select:focus, input:focus { box-shadow: 2px 2px 0 var(--cobalt); }
+
+  /* ============ Buttons: plotter-stamp primary ============ */
+  .btn {
+    appearance: none; border-radius: 8px; padding: 11px 18px;
+    font-weight: 800; font-size: .93rem; letter-spacing: -0.01em; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1.5px solid var(--ink);
+    transition: transform .12s ease, box-shadow .12s ease, background .15s;
+  }
+  .btn:disabled { opacity: .55; cursor: not-allowed; transform: none !important; box-shadow: none !important; }
+  .btn-primary { background: var(--cobalt); border-color: var(--ink); color: #fff; box-shadow: 3px 3px 0 rgba(19,27,46,.9); }
+  [data-theme="dark"] .btn-primary { color: #081226; box-shadow: 3px 3px 0 rgba(0,0,0,.55); }
+  .btn-primary:not(:disabled):hover { transform: translate(-1px,-1px); box-shadow: 4px 4px 0 rgba(19,27,46,.9); background: var(--cobalt-deep); }
+  [data-theme="dark"] .btn-primary:not(:disabled):hover { background: var(--cobalt-deep); }
+  .btn-primary:not(:disabled):active { transform: translate(2px,2px); box-shadow: 0 0 0 rgba(0,0,0,0); }
+  .btn-ghost { background: var(--sheet); color: var(--ink); box-shadow: 2px 2px 0 rgba(19,27,46,.9); font-weight: 700; }
+  [data-theme="dark"] .btn-ghost { box-shadow: 2px 2px 0 rgba(0,0,0,.55); }
+  .btn-ghost:not(:disabled):hover { transform: translate(-1px,-1px); box-shadow: 3px 3px 0 rgba(19,27,46,.9); border-color: var(--cobalt); }
+  .btn-sm { padding: 8px 12px; font-size: .84rem; }
+
+  .spinner {
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.4); border-top-color: #fff;
+    animation: spin .8s linear infinite; display: none;
+  }
+  [data-theme="dark"] .spinner { border-top-color: #081226; }
+  .btn.loading .spinner { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Specimen tags instead of generic pills */
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .chip {
+    font-family: var(--mono); font-size: .76rem;
+    border: 1.5px solid var(--ink); background: var(--sheet); color: var(--ink);
+    border-radius: 6px; padding: 6px 10px; cursor: pointer;
+    transition: transform .12s ease, box-shadow .12s ease;
+  }
+  .chip b { color: var(--copper); margin-right: 6px; font-weight: 700; }
+  .chip:hover { transform: translate(-1px,-1px); box-shadow: 2px 2px 0 rgba(19,27,46,.9); }
+  [data-theme="dark"] .chip:hover { box-shadow: 2px 2px 0 rgba(0,0,0,.55); }
+
+  /* ============ Status ============ */
+  .status { display: none; margin-top: 14px; border-radius: 8px; padding: 11px 14px; font-size: .89rem; border: 1.5px solid var(--ink); }
+  .status.show { display: block; animation: fadeIn .25s ease; }
+  .status.error { background: var(--err-bg); color: var(--err); }
+  .status.info { background: var(--cobalt-soft); color: var(--ink); }
+  .status.success { background: var(--ok-bg); color: var(--ok); }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+  /* ============ Plotter viewport (signature element) ============ */
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .sheet-frame { position: relative; margin-top: 14px; }
+  .sheet-frame::before, .sheet-frame::after,
+  .sheet-frame .tick-b::before, .sheet-frame .tick-b::after {
+    content: ""; position: absolute; width: 18px; height: 18px; z-index: 2; pointer-events: none;
+  }
+  .sheet-frame::before { top: -2px; left: -2px; border-top: 3px solid var(--copper); border-left: 3px solid var(--copper); }
+  .sheet-frame::after { top: -2px; right: -2px; border-top: 3px solid var(--copper); border-right: 3px solid var(--copper); }
+  .sheet-frame .tick-b::before { bottom: -2px; left: -2px; border-bottom: 3px solid var(--copper); border-left: 3px solid var(--copper); }
+  .sheet-frame .tick-b::after { bottom: -2px; right: -2px; border-bottom: 3px solid var(--copper); border-right: 3px solid var(--copper); }
+  #diagram-container {
+    border: 1.5px solid var(--ink); border-radius: 8px;
+    background-color: var(--sheet-2);
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1.4px);
+    background-size: 18px 18px;
+    min-height: 230px; display: grid; place-items: center;
+    padding: 26px 18px; overflow: auto;
+  }
+  #diagram-container.has-diagram { background-image: none; background: var(--sheet); }
+  #diagram-container svg { max-width: 100%; height: auto; }
+  .placeholder { color: var(--muted); text-align: center; font-size: .92rem; max-width: 440px; font-family: var(--font); }
+  .placeholder .big { font-size: 2rem; display: block; margin-bottom: 6px; }
+
+  .skeleton { width: 100%; display: grid; gap: 10px; }
+  .skeleton div {
+    height: 16px; border-radius: 6px;
+    background: linear-gradient(90deg, var(--cobalt-soft) 25%, var(--line) 50%, var(--cobalt-soft) 75%);
+    background-size: 200% 100%; animation: shimmer 1.2s infinite;
+  }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+
+  details.code-collapse { margin-top: 14px; border: 1.5px solid var(--ink); border-radius: 8px; overflow: hidden; background: var(--sheet); }
+  details.code-collapse summary {
+    cursor: pointer; padding: 11px 14px; font-weight: 750; font-size: .88rem; list-style: none;
+    display: flex; align-items: center; justify-content: space-between; background: var(--sheet-2);
+  }
+  details.code-collapse summary::-webkit-details-marker { display: none; }
+  details.code-collapse summary:hover { background: var(--cobalt-soft); }
+  textarea#mermaid-code {
+    width: 100%; min-height: 170px; border: none; border-top: 1.5px solid var(--ink);
+    background: #0E1528; color: #DCE6FF; font-family: var(--mono);
+    font-size: .83rem; line-height: 1.6; padding: 14px; resize: vertical; outline: none;
+  }
+  pre.raw-fallback {
+    white-space: pre-wrap; font-family: var(--mono); font-size: .83rem;
+    background: #0E1528; color: #DCE6FF; padding: 14px; margin: 0;
+    border-top: 1.5px solid var(--ink); max-height: 320px; overflow: auto;
+  }
+
+  /* ============ Modal ============ */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(8, 18, 38, .6); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; padding: 18px; z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 520px; background: var(--sheet);
+    border: 1.5px solid var(--ink); border-radius: 12px;
+    box-shadow: 6px 6px 0 rgba(19,27,46,.9); padding: 22px; animation: pop .22s ease;
+  }
+  @keyframes pop { from { opacity: 0; transform: scale(.97) translateY(6px); } to { opacity: 1; transform: none; } }
+  .modal h3 { margin: 0 0 4px; letter-spacing: -0.02em; }
+  .modal p.desc { margin: 0 0 16px; color: var(--muted); font-size: .89rem; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-weight: 700; font-size: .87rem; margin-bottom: 6px; }
+  .field input, .field select { width: 100%; }
+  .key-row { display: flex; gap: 8px; }
+  .key-row input { flex: 1; font-family: var(--mono); }
+  .hint { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+  .key-status { font-size: .83rem; margin-top: 8px; font-weight: 700; font-family: var(--mono); }
+  .key-status.ok { color: var(--ok); }
+  .key-status.missing { color: var(--copper); }
+
+  footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 22px; font-family: var(--mono); }
+
+  @media (max-width: 640px) {
+    .wrap { padding: 16px 14px 44px; }
+    .tb-meta { border-left: none; border-top: 1.5px solid var(--ink); grid-template-columns: repeat(3, 1fr); width: 100%; }
+    .tb-meta div { border-bottom: none; border-right: 1px solid var(--line); }
+    .tb-meta div:last-child { border-right: none; }
+    .tb-brand h1 { font-size: 1.6rem; }
+    .card { padding: 16px; }
+    .row.space { align-items: stretch; flex-direction: column; }
+    .toolbar .btn { flex: 1; justify-content: center; }
+    #generate-btn { width: 100%; justify-content: center; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- ================= Title-block header ================= -->
+  <header class="top">
+    <div class="titleblock">
+      <div class="tb-top">
+        <div class="tb-brand">
+          <div class="eyebrow">DWG · Text-to-diagram plotter</div>
+          <h1>DiagramGPT <span class="thin">Clone</span><span class="ink-dot">.</span></h1>
+          <p>Describe a process in plain words — Groq drafts the Mermaid, this sheet plots it. No backend, no tracking.</p>
+        </div>
+        <div class="tb-meta" aria-hidden="true">
+          <div><b>Sheet</b>01 / 01</div>
+          <div><b>Scale</b>1 : 1</div>
+          <div><b>Rev</b>A</div>
+        </div>
+      </div>
+      <div class="tb-actions">
+        <span class="tb-graph" aria-hidden="true">
+          <svg width="72" height="20" viewBox="0 0 72 20" fill="none" role="img" aria-label="Node edge motif">
+            <circle cx="6" cy="10" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="36" cy="4" r="3" fill="currentColor" opacity=".85"/>
+            <circle cx="66" cy="14" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M10 9 L32 5 M39 6 L62 13" stroke="currentColor" stroke-width="1.6" stroke-dasharray="3 2.4"/>
+          </svg>
+          prompt → mermaid → plot
+        </span>
+        <div class="top-actions">
+          <button class="icon-btn" id="theme-btn" title="Toggle blueprint / paper theme" aria-label="Toggle theme">◐ Theme</button>
+          <button class="icon-btn" id="settings-btn" title="API key & model settings" aria-label="Open settings">⚙ Settings</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ================= Prompt input ================= -->
+  <section class="card" aria-labelledby="prompt-heading">
+    <div class="card-head">
+      <h2 id="prompt-heading"><span class="no">01 /</span>Describe your diagram</h2>
+      <span class="sheet-no">Input — natural language</span>
+    </div>
+    <p class="sub">Name the actors, steps, and decisions. Example: “User signs up, email is verified, then account is created.”</p>
+
+    <label class="lbl" for="prompt">Prompt</label>
+    <textarea id="prompt" placeholder="e.g. User signs up, email is verified, then account is created. If verification fails, show an error and allow retry…" maxlength="4000"></textarea>
+
+    <div class="row space">
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+        <label for="model-select" class="meta" style="font-weight:600;">MODEL</label>
+        <select id="model-select" aria-label="Groq model">
+          <option value="llama-3.3-70b-versatile">llama-3.3-70b-versatile</option>
+          <option value="llama-3.1-8b-versatile">llama-3.1-8b-versatile</option>
+          <option value="llama-3.1-8b-instant">llama-3.1-8b-instant</option>
+          <option value="mixtral-8x7b-32768">mixtral-8x7b-32768</option>
+          <option value="gemma2-9b-it">gemma2-9b-it</option>
+        </select>
+        <span class="meta" id="char-count">0 / 4000</span>
+      </div>
+      <button class="btn btn-primary" id="generate-btn">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="generate-label">Plot diagram →</span>
+      </button>
+    </div>
+
+    <div class="chips" aria-label="Try an example">
+      <button class="chip" data-example="User signs up, email is verified, then account is created. If verification fails, show an error and allow retry."><b>EX.01</b>Signup flow</button>
+      <button class="chip" data-example="Sequence diagram: customer orders food via app, restaurant confirms, driver picks up and delivers, customer pays."><b>EX.02</b>Food delivery</button>
+      <button class="chip" data-example="State diagram for an order: pending, paid, shipped, delivered, cancelled with transitions."><b>EX.03</b>Order states</button>
+      <button class="chip" data-example="ER diagram for a blog: users, posts, comments with relationships."><b>EX.04</b>Blog ERD</button>
+      <button class="chip" data-example="Gantt chart for launching a website over 4 weeks: design, development, testing, deployment."><b>EX.05</b>Project Gantt</button>
+    </div>
+
+    <div class="status" id="status" role="alert" aria-live="polite"></div>
+  </section>
+
+  <!-- ================= Diagram output ================= -->
+  <section class="card" aria-labelledby="output-heading">
+    <div class="card-head">
+      <h2 id="output-heading"><span class="no">02 /</span>Plot</h2>
+      <span class="sheet-no">Output — mermaid · editable</span>
+    </div>
+    <p class="sub">Rendered with mermaid.js. Edit the code below and re-plot any time.</p>
+    <div class="row space" style="margin-top:0;">
+      <div class="toolbar">
+        <button class="btn btn-ghost btn-sm" id="copy-btn" title="Copy Mermaid code">Copy</button>
+        <button class="btn btn-ghost btn-sm" id="svg-btn" title="Download as SVG">↓ SVG</button>
+        <button class="btn btn-ghost btn-sm" id="png-btn" title="Download as PNG">↓ PNG</button>
+      </div>
+    </div>
+
+    <div class="sheet-frame">
+      <span class="tick-b" aria-hidden="true"></span>
+      <div id="diagram-container" aria-live="polite">
+        <div class="placeholder">
+          <span class="big">◈</span>
+          Empty sheet. Add your Groq API key in <strong>Settings</strong>, write a prompt, and plot.
+        </div>
+      </div>
+    </div>
+
+    <!-- Collapsible raw-code preview (editable so users can fix + re-render) -->
+    <details class="code-collapse" id="code-details" open>
+      <summary><span>§ Mermaid source — editable</span><span class="meta">live</span></summary>
+      <textarea id="mermaid-code" spellcheck="false" placeholder="Raw Mermaid code will appear here after generation…"></textarea>
+      <div style="display:flex; gap:8px; padding:12px; border-top:1.5px solid var(--ink); flex-wrap:wrap; align-items:center; background:var(--sheet-2);">
+        <button class="btn btn-ghost btn-sm" id="rerender-btn">↻ Re-plot edited code</button>
+        <span class="meta" id="render-meta">No diagram yet.</span>
+      </div>
+      <!-- Shown only when mermaid fails to parse -->
+      <pre class="raw-fallback" id="raw-fallback" hidden></pre>
+    </details>
+  </section>
+
+  <!-- ================= How it works ================= -->
+  <section class="card">
+    <div class="card-head">
+      <h2><span class="no">03 /</span>How it works</h2>
+      <span class="sheet-no">Notes</span>
+    </div>
+    <p class="sub" style="margin-bottom:0;">
+      Your prompt → Groq chat completions (<code style="font-family:var(--mono);font-size:.82em;">https://api.groq.com/openai/v1/chat/completions</code>)
+      → raw Mermaid → plotted locally with mermaid.js v10.
+      Your API key stays in <code style="font-family:var(--mono);font-size:.82em;">localStorage</code> and is only sent to Groq. No backend, no tracking.
+      Get a key free at <a href="https://console.groq.com/keys" target="_blank" rel="noopener">console.groq.com/keys</a>.
+    </p>
+  </section>
+
+  <footer>DWG-01 · DIAGRAMGPT CLONE · PAPER → PLOT · SINGLE FILE</footer>
+</div>
+
+<!-- ================= Settings modal ================= -->
+<div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div class="modal">
+    <h3 id="settings-title">Settings</h3>
+    <p class="desc">Your Groq API key is stored only in this browser's localStorage. It is never logged or sent anywhere except api.groq.com.</p>
+
+    <div class="field">
+      <label for="api-key-input">Groq API key</label>
+      <div class="key-row">
+        <input type="password" id="api-key-input" placeholder="gsk_…" autocomplete="off" spellcheck="false" />
+        <button class="btn btn-ghost btn-sm" id="toggle-key-visibility" title="Show / hide key">Show</button>
+      </div>
+      <div class="key-status missing" id="key-status">No API key saved.</div>
+      <div class="hint">Create one at <a href="https://console.groq.com/keys" target="_blank" rel="noopener">console.groq.com/keys</a>. Keys start with <code>gsk_</code>.</div>
+    </div>
+
+    <div class="field">
+      <label for="model-select-settings">Groq model</label>
+      <select id="model-select-settings">
+        <option value="llama-3.3-70b-versatile">llama-3.3-70b-versatile (recommended, best quality)</option>
+        <option value="llama-3.1-8b-versatile">llama-3.1-8b-versatile</option>
+        <option value="llama-3.1-8b-instant">llama-3.1-8b-instant (fastest)</option>
+        <option value="mixtral-8x7b-32768">mixtral-8x7b-32768 (long context)</option>
+        <option value="gemma2-9b-it">gemma2-9b-it (lightweight)</option>
+      </select>
+      <div class="hint">Model names follow the Groq Cloud / OpenAI-compatible API. If one is deprecated, try another.</div>
+    </div>
+
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn btn-ghost btn-sm" id="reset-key-btn">Reset key</button>
+      <button class="btn btn-ghost btn-sm" id="close-settings-btn">Close</button>
+      <button class="btn btn-primary btn-sm" id="save-settings-btn">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* =====================================================================
+   DiagramGPT Clone — single-file app
+   Flow: prompt -> Groq chat completions -> clean Mermaid -> mermaid.render
+   ===================================================================== */
+
+// ---------- Constants ----------
+const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
+const LS_KEY = 'diagramgpt_groq_key';
+const LS_MODEL = 'diagramgpt_model';
+const LS_THEME = 'diagramgpt_theme';
+
+// Exact system prompt required by the spec.
+const SYSTEM_PROMPT = `You are DiagramGPT, an expert diagram engineer. Convert the user's request into a single valid Mermaid diagram definition.
+
+Rules:
+
+Output ONLY raw Mermaid code. No markdown fences, no explanations, no comments.
+Pick the best diagram type automatically: flowchart TD|LR | sequenceDiagram | classDiagram | stateDiagram-v2 | erDiagram | gantt | pie | journey | mindmap
+Use concise node labels (max ~6 words). Never use parentheses, quotes, or special characters inside [] {} () labels unless properly escaped.
+Flowchart syntax: A["Label"] --> B["Label"]; decisions: C{"Condition?"}
+Keep diagrams readable: max 15 nodes unless the user asks for more.
+Add short edge labels where they clarify meaning.
+If the request is ambiguous, make a reasonable choice. Never ask questions.
+Always start with a valid diagram type keyword on line 1.`;
+
+// ---------- DOM refs ----------
+const $ = (id) => document.getElementById(id);
+const promptEl = $('prompt');
+const generateBtn = $('generate-btn');
+const generateLabel = $('generate-label');
+const statusEl = $('status');
+const diagramContainer = $('diagram-container');
+const codeEl = $('mermaid-code');
+const renderMeta = $('render-meta');
+const rawFallback = $('raw-fallback');
+const charCount = $('char-count');
+const modelSelect = $('model-select');
+const modelSelectSettings = $('model-select-settings');
+
+// ---------- State (never stores/logs the key beyond localStorage read) ----------
+let isGenerating = false;   // guards against double-click / concurrent calls
+let lastSvg = '';            // last successfully rendered SVG string (for export)
+let renderCounter = 0;       // unique mermaid render ids
+
+// ---------- Theme ----------
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  try { localStorage.setItem(LS_THEME, theme); } catch (_) {}
+  $('theme-btn').textContent = theme === 'dark' ? '☀ Theme' : '◐ Theme';
+  initMermaid(theme);
+  // Re-render existing diagram in the new theme so colors stay correct.
+  if (codeEl.value.trim()) {
+    renderMermaid(codeEl.value, { silent: true }).catch(() => {});
+  }
+}
+
+function initMermaid(theme) {
+  // mermaid v10 global. Guard in case CDN failed (offline).
+  if (!window.mermaid) return;
+  const isDark = theme === 'dark';
+  window.mermaid.initialize({
+    startOnLoad: false,
+    theme: isDark ? 'dark' : 'default',
+    securityLevel: 'loose',
+    flowchart: { htmlLabels: true, curve: 'basis' },
+    themeVariables: isDark
+      ? { primaryColor: '#1A2A5E', primaryTextColor: '#E6EDFB', lineColor: '#7AA2FF' }
+      : { primaryColor: '#E2E8FF', primaryTextColor: '#131B2E', lineColor: '#2447F9' }
+  });
+}
+
+// ---------- Status helpers ----------
+function showStatus(message, type = 'info') {
+  statusEl.textContent = message;
+  statusEl.className = 'status show ' + type;
+}
+function clearStatus() {
+  statusEl.textContent = '';
+  statusEl.className = 'status';
+}
+
+// ---------- Settings (localStorage, never logged) ----------
+function getApiKey() {
+  try { return (localStorage.getItem(LS_KEY) || '').trim(); } catch (_) { return ''; }
+}
+function getModel() {
+  try { return localStorage.getItem(LS_MODEL) || 'llama-3.3-70b-versatile'; } catch (_) { return 'llama-3.3-70b-versatile'; }
+}
+function refreshKeyStatus() {
+  const has = !!getApiKey();
+  const el = $('key-status');
+  el.textContent = has ? '● API key saved in this browser.' : 'No API key saved.';
+  el.className = 'key-status ' + (has ? 'ok' : 'missing');
+}
+function openSettings() {
+  $('api-key-input').value = getApiKey();
+  modelSelectSettings.value = getModel();
+  refreshKeyStatus();
+  $('settings-modal').classList.add('open');
+}
+function closeSettings() {
+  $('settings-modal').classList.remove('open');
+  // Clear the input value from memory/DOM when closing (defensive).
+  $('api-key-input').value = '';
+}
+function saveSettings() {
+  const key = $('api-key-input').value.trim();
+  const model = modelSelectSettings.value;
+  try {
+    if (key) localStorage.setItem(LS_KEY, key);
+    localStorage.setItem(LS_MODEL, model);
+  } catch (_) {
+    showStatus('Could not save settings — browser storage is unavailable.', 'error');
+    return;
+  }
+  modelSelect.value = model;
+  refreshKeyStatus();
+  closeSettings();
+  showStatus(key ? 'Settings saved. You can generate diagrams now.' : 'Model saved. Add an API key to generate.', key ? 'success' : 'info');
+  setTimeout(clearStatus, 3500);
+}
+
+// ---------- Mermaid code cleanup ----------
+// Models sometimes wrap code in ```mermaid fences despite instructions — strip them.
+function cleanMermaidCode(raw) {
+  if (!raw) return '';
+  let code = raw.trim();
+  // Remove markdown fences: ```mermaid ... ``` or ``` ... ```
+  code = code.replace(/^```(?:mermaid)?\s*/i, '').replace(/\s*```\s*$/i, '');
+  // Drop any leading/trailing prose lines that slipped through (keep from first diagram keyword).
+  const keywords = ['flowchart', 'graph', 'sequencediagram', 'classdiagram', 'statediagram', 'erdiagram', 'gantt', 'pie', 'journey', 'mindmap'];
+  const lines = code.split('\n');
+  const startIdx = lines.findIndex((l) => keywords.some((k) => l.trim().toLowerCase().startsWith(k)));
+  if (startIdx > 0) code = lines.slice(startIdx).join('\n');
+  return code.trim();
+}
+
+// ---------- Groq API call ----------
+async function callGroq(userPrompt, apiKey, model) {
+  const res = await fetch(GROQ_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + apiKey // never console.log this
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt }
+      ],
+      temperature: 0.3,
+      max_tokens: 1500
+    })
+  });
+
+  // Friendly errors for common HTTP failures.
+  if (!res.ok) {
+    let detail = '';
+    try { detail = await res.text(); } catch (_) {}
+    if (res.status === 401) throw new Error('Invalid API key (401). Check your Groq key in Settings — it should start with gsk_.');
+    if (res.status === 429) throw new Error('Rate limit or quota exceeded (429). Wait a moment and try again, or use a smaller/faster model.');
+    if (res.status === 400) throw new Error('Bad request (400). The model name may be invalid — try llama-3.3-70b-versatile. ' + detail.slice(0, 200));
+    if (res.status >= 500) throw new Error('Groq server error (' + res.status + '). Please retry in a few seconds.');
+    throw new Error('Groq request failed (' + res.status + '): ' + detail.slice(0, 200));
+  }
+
+  const data = await res.json();
+  const text = data?.choices?.[0]?.message?.content?.trim();
+  if (!text) throw new Error('Empty response from the API. Try rephrasing your prompt or switching models.');
+  return text;
+}
+
+// ---------- Rendering ----------
+async function renderMermaid(code, opts = {}) {
+  const { silent = false } = opts;
+  const cleaned = cleanMermaidCode(code);
+
+  if (!window.mermaid) {
+    throw new Error('mermaid.js failed to load (CDN unreachable). Check your connection and reload.');
+  }
+  // mermaid.render requires a unique id per call to avoid "duplicate id" errors.
+  const id = 'diagram-' + (++renderCounter) + '-' + Date.now();
+  try {
+    const { svg } = await window.mermaid.render(id, cleaned);
+    lastSvg = svg;
+    diagramContainer.innerHTML = svg;
+    diagramContainer.classList.add('has-diagram');
+    rawFallback.hidden = true;
+    if (!silent) {
+      renderMeta.textContent = 'Plotted · ' + new Date().toLocaleTimeString();
+    }
+    return svg;
+  } catch (err) {
+    // Spec behavior: on render failure show raw code in a <pre> with a note.
+    lastSvg = '';
+    diagramContainer.classList.remove('has-diagram');
+    diagramContainer.innerHTML = '';
+    const note = document.createElement('div');
+    note.className = 'placeholder';
+    note.innerHTML = '⚠️ <strong>Rendering failed — here\'s the code.</strong><br />The AI returned Mermaid that didn\'t parse. You can edit it below and hit Re-plot.';
+    diagramContainer.appendChild(note);
+    rawFallback.textContent = cleaned;
+    rawFallback.hidden = false;
+    renderMeta.textContent = 'Render error: ' + (err?.message || err).toString().slice(0, 140);
+    throw err;
+  }
+}
+
+// ---------- Generate (main action, double-click safe) ----------
+async function handleGenerate() {
+  if (isGenerating) return; // debounce / prevent double-click
+  const userPrompt = promptEl.value.trim();
+  const apiKey = getApiKey();
+  const model = modelSelect.value || getModel();
+
+  if (!userPrompt) {
+    showStatus('Please describe your diagram first — the prompt is empty.', 'error');
+    promptEl.focus();
+    return;
+  }
+  if (!apiKey) {
+    showStatus('Missing Groq API key. Open Settings and paste your key (get one free at console.groq.com/keys).', 'error');
+    openSettings();
+    return;
+  }
+
+  isGenerating = true;
+  generateBtn.disabled = true;
+  generateBtn.classList.add('loading');
+  generateLabel.textContent = 'Plotting…';
+  clearStatus();
+
+  // Loading indicator in the diagram pane.
+  diagramContainer.classList.remove('has-diagram');
+  diagramContainer.innerHTML = '<div class="skeleton" style="max-width:480px;width:100%"><div style="width:60%"></div><div></div><div style="width:80%"></div><div style="width:45%"></div></div>';
+  showStatus('Asking Groq (' + model + ') for Mermaid code…', 'info');
+
+  try {
+    const raw = await callGroq(userPrompt, apiKey, model);
+    const cleaned = cleanMermaidCode(raw);
+    if (!cleaned) throw new Error('Empty response from the API. Try rephrasing your prompt.');
+    codeEl.value = cleaned;
+    $('code-details').open = true;
+    await renderMermaid(cleaned);
+    showStatus('Diagram plotted successfully.', 'success');
+    setTimeout(clearStatus, 4000);
+  } catch (err) {
+    // Network errors surface as TypeError: Failed to fetch.
+    const msg = err instanceof TypeError
+      ? 'Network error — check your internet connection and try again.'
+      : (err?.message || 'Something went wrong. Please try again.');
+    showStatus(msg, 'error');
+    // If we have previously-typed code, keep it; otherwise leave placeholder note.
+    if (!codeEl.value.trim() && diagramContainer.querySelector('.skeleton')) {
+      diagramContainer.innerHTML = '<div class="placeholder"><span class="big">○</span>Plotting failed. See the message above.</div>';
+    }
+  } finally {
+    isGenerating = false;
+    generateBtn.disabled = false;
+    generateBtn.classList.remove('loading');
+    generateLabel.textContent = 'Plot diagram →';
+  }
+}
+
+// ---------- Export: copy ----------
+async function copyCode() {
+  const code = codeEl.value.trim();
+  if (!code) {
+    showStatus('Nothing to copy yet — generate a diagram first.', 'error');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(code);
+  } catch (_) {
+    // Fallback for non-secure contexts / older browsers.
+    codeEl.select();
+    document.execCommand('copy');
+    window.getSelection()?.removeAllRanges();
+  }
+  showStatus('Mermaid code copied to clipboard.', 'success');
+  setTimeout(clearStatus, 2500);
+}
+
+// ---------- Export: SVG download ----------
+function downloadSVG() {
+  if (!lastSvg) {
+    showStatus('Nothing to download yet — generate a diagram first (and make sure it renders).', 'error');
+    return;
+  }
+  const blob = new Blob([lastSvg], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'diagram-' + Date.now() + '.svg';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  showStatus('SVG downloaded.', 'success');
+  setTimeout(clearStatus, 2500);
+}
+
+// ---------- Export: PNG download (SVG -> canvas -> PNG) ----------
+async function downloadPNG() {
+  if (!lastSvg) {
+    showStatus('Nothing to download yet — generate a diagram first (and make sure it renders).', 'error');
+    return;
+  }
+  showStatus('Converting to PNG…', 'info');
+  try {
+    // Ensure the SVG has explicit dimensions for rasterization.
+    let svgText = lastSvg;
+    if (!svgText.includes('xmlns=')) {
+      svgText = svgText.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    const svgBlob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error('Could not rasterize the SVG. Try SVG download instead.'));
+      img.src = url;
+    });
+
+    const scale = 3; // high-res export
+    const w = img.width || 900;
+    const h = img.height || 600;
+    const canvas = document.createElement('canvas');
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    const ctx = canvas.getContext('2d');
+    // Fill background so PNG isn't transparent (match theme).
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    ctx.fillStyle = isDark ? '#0D1B38' : '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, w, h);
+    URL.revokeObjectURL(url);
+
+    const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!pngBlob) throw new Error('Canvas export failed. Try SVG download instead.');
+    const pngUrl = URL.createObjectURL(pngBlob);
+    const a = document.createElement('a');
+    a.href = pngUrl;
+    a.download = 'diagram-' + Date.now() + '.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(pngUrl), 2000);
+    showStatus('PNG downloaded.', 'success');
+    setTimeout(clearStatus, 2500);
+  } catch (err) {
+    showStatus(err?.message || 'PNG export failed.', 'error');
+  }
+}
+
+// ---------- Wiring ----------
+function init() {
+  // Restore persisted settings.
+  const savedModel = getModel();
+  modelSelect.value = savedModel;
+  modelSelectSettings.value = savedModel;
+  const savedTheme = (() => { try { return localStorage.getItem(LS_THEME); } catch (_) { return null; } })();
+  applyTheme(savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : 'light');
+
+  // Char counter.
+  const updateCount = () => { charCount.textContent = promptEl.value.length + ' / 4000'; };
+  promptEl.addEventListener('input', updateCount);
+  updateCount();
+
+  // Keep both model dropdowns in sync.
+  modelSelect.addEventListener('change', () => {
+    try { localStorage.setItem(LS_MODEL, modelSelect.value); } catch (_) {}
+    modelSelectSettings.value = modelSelect.value;
+  });
+
+  // Generate: click + Cmd/Ctrl+Enter in textarea.
+  generateBtn.addEventListener('click', handleGenerate);
+  promptEl.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') handleGenerate();
+  });
+
+  // Example chips fill the prompt.
+  document.querySelectorAll('.chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      promptEl.value = chip.getAttribute('data-example') || '';
+      promptEl.dispatchEvent(new Event('input'));
+      promptEl.focus();
+    });
+  });
+
+  // Re-render edited code.
+  $('rerender-btn').addEventListener('click', async () => {
+    const code = codeEl.value.trim();
+    if (!code) { showStatus('Code box is empty — nothing to render.', 'error'); return; }
+    try {
+      await renderMermaid(code);
+      showStatus('Re-rendered from edited code.', 'success');
+      setTimeout(clearStatus, 2500);
+    } catch (_) {
+      showStatus('That code still doesn\'t parse — see “Rendering failed” note. Fix the syntax and retry.', 'error');
+    }
+  });
+
+  // Exports.
+  $('copy-btn').addEventListener('click', copyCode);
+  $('svg-btn').addEventListener('click', downloadSVG);
+  $('png-btn').addEventListener('click', downloadPNG);
+
+  // Settings modal.
+  $('settings-btn').addEventListener('click', openSettings);
+  $('close-settings-btn').addEventListener('click', closeSettings);
+  $('save-settings-btn').addEventListener('click', saveSettings);
+  $('settings-modal').addEventListener('click', (e) => {
+    if (e.target === $('settings-modal')) closeSettings(); // click outside to close
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeSettings();
+  });
+  $('reset-key-btn').addEventListener('click', () => {
+    try { localStorage.removeItem(LS_KEY); } catch (_) {}
+    $('api-key-input').value = '';
+    refreshKeyStatus();
+    showStatus('API key removed from this browser.', 'info');
+    setTimeout(clearStatus, 2500);
+  });
+  $('toggle-key-visibility').addEventListener('click', () => {
+    const input = $('api-key-input');
+    input.type = input.type === 'password' ? 'text' : 'password';
+  });
+
+  // Theme toggle.
+  $('theme-btn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    applyTheme(cur);
+  });
+
+  // Nudge users without a key.
+  if (!getApiKey()) {
+    renderMeta.textContent = 'Tip: open Settings to add your Groq API key.';
+  }
+  refreshKeyStatus();
+}
+
+// Boot after DOM + mermaid CDN are ready.
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}
+</script>
+</body>
+</html>
